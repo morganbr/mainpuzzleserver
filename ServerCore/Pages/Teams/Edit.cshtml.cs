@@ -1,4 +1,5 @@
-﻿using System.Linq;
+﻿using System.ComponentModel.DataAnnotations;
+using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
@@ -17,80 +18,150 @@ namespace ServerCore.Pages.Teams
         {
         }
 
-        [BindProperty]
         public Team Team { get; set; }
 
-        public async Task<IActionResult> OnGetAsync(int teamId)
-        {
-            Team = await _context.Teams.FirstOrDefaultAsync(m => m.ID == teamId);
+        [BindProperty]
+        public TeamInput Input { get; set; } = new TeamInput();
 
+        public class TeamInput
+        {
+            [Required, MaxLength(100)]
+            public string Name { get; set; }
+            [MaxLength(200)]
+            public string CustomRoom { get; set; }
+            [Required, MaxLength(500)]
+            public string PrimaryContactEmail { get; set; }
+            [Phone, MaxLength(20)]
+            public string PrimaryPhoneNumber { get; set; }
+            [Phone, MaxLength(20)]
+            public string SecondaryPhoneNumber { get; set; }
+            public bool IsRemoteTeam { get; set; }
+            public bool IsLookingForTeammates { get; set; }
+            [MaxLength(500)]
+            public string Bio { get; set; }
+        }
+
+        private bool isEditingAsAdmin;
+
+        private async Task<IActionResult> LoadAuthorizedTeamAsync(int teamId)
+        {
+            Team = await _context.Teams.FirstOrDefaultAsync(t => t.ID == teamId && t.EventID == Event.ID);
             if (Team == null)
             {
                 return NotFound();
             }
+            if (LoggedInUser == null)
+            {
+                return Challenge();
+            }
+
+            bool isAdmin = await LoggedInUser.IsAdminForEvent(_context, Event);
+            isEditingAsAdmin = EventRole == EventRole.admin && isAdmin;
+            if ((EventRole == EventRole.admin && !isAdmin)
+                || (!isAdmin && !await _context.TeamMembers.AnyAsync(m =>
+                    m.Team.ID == Team.ID && m.Team.EventID == Event.ID && m.Member.ID == LoggedInUser.ID)))
+            {
+                return Forbid();
+            }
+            return null;
+        }
+
+        public async Task<IActionResult> OnGetAsync([FromRoute] int teamId)
+        {
+            IActionResult failure = await LoadAuthorizedTeamAsync(teamId);
+            if (failure != null)
+            {
+                return failure;
+            }
+            Input = new TeamInput
+            {
+                Name = Team.Name,
+                CustomRoom = Team.CustomRoom,
+                PrimaryContactEmail = Team.PrimaryContactEmail,
+                PrimaryPhoneNumber = Team.PrimaryPhoneNumber,
+                SecondaryPhoneNumber = Team.SecondaryPhoneNumber,
+                IsRemoteTeam = Team.IsRemoteTeam,
+                IsLookingForTeammates = Team.IsLookingForTeammates,
+                Bio = Team.Bio
+            };
             return Page();
         }
 
-        public async Task<IActionResult> OnPostAsync()
+        public async Task<IActionResult> OnPostAsync([FromRoute] int teamId)
         {
-            if (string.IsNullOrWhiteSpace(Team.PrimaryContactEmail))
+            IActionResult failure = await LoadAuthorizedTeamAsync(teamId);
+            if (failure != null)
             {
-                ModelState.AddModelError("Team.PrimaryContactEmail", "An email is required.");
-            }
-            else if (!MailHelper.IsValidEmail(Team.PrimaryContactEmail))
-            {
-                ModelState.AddModelError("Team.PrimaryContactEmail", "This email address is not valid.");
+                return failure;
             }
 
-            ModelState.Remove("Team.Event");
+            // Gate conditional fields using persisted state, just as the GET form does.
+            bool canEditLocalFields = !Event.IsRemote && !Team.IsRemoteTeam;
+            bool canEditRoom = canEditLocalFields && (!Event.IsInternEvent || isEditingAsAdmin);
+            bool canEditRemote = Event.AllowsRemoteTeams && (!Event.LockChangesToRemoteStatus || isEditingAsAdmin);
+            if (!CanChangeTeamName())
+            {
+                Input.Name = Team.Name;
+                ModelState.Remove("Input.Name");
+            }
+            if (!canEditRoom)
+            {
+                Input.CustomRoom = Team.CustomRoom;
+                ModelState.Remove("Input.CustomRoom");
+            }
+            if (!canEditLocalFields)
+            {
+                Input.PrimaryPhoneNumber = Team.PrimaryPhoneNumber;
+                Input.SecondaryPhoneNumber = Team.SecondaryPhoneNumber;
+                ModelState.Remove("Input.PrimaryPhoneNumber");
+                ModelState.Remove("Input.SecondaryPhoneNumber");
+            }
+            if (!canEditRemote)
+            {
+                Input.IsRemoteTeam = Team.IsRemoteTeam;
+                ModelState.Remove("Input.IsRemoteTeam");
+            }
+
+            if (string.IsNullOrWhiteSpace(Input.PrimaryContactEmail))
+            {
+                ModelState.AddModelError("Input.PrimaryContactEmail", "An email is required.");
+            }
+            else if (!MailHelper.IsValidEmail(Input.PrimaryContactEmail))
+            {
+                ModelState.AddModelError("Input.PrimaryContactEmail", "This email address is not valid.");
+            }
+
+            if (CanChangeTeamName())
+            {
+                Input.Name = TeamHelper.UnicodeSanitizeTeamName(Input.Name ?? string.Empty);
+                if (string.IsNullOrWhiteSpace(Input.Name))
+                {
+                    ModelState.AddModelError("Input.Name", "Team names cannot be left blank.");
+                }
+                else if (Input.Name != Team.Name && TeamHelper.IsTeamNameTaken(_context, Event.ID, Input.Name))
+                {
+                    ModelState.AddModelError("Input.Name", "Another team has this name.");
+                }
+            }
+
             if (!ModelState.IsValid)
             {
                 return Page();
             }
-            Team.EventID = Event.ID;
 
-            Team existingTeam = await (from team in _context.Teams
-                                where team.ID == Team.ID
-                                select team).SingleOrDefaultAsync();
-            if (existingTeam == null)
+            // Update only allowed properties on the tracked, authorized entity.
+            // Password, hint coins, disqualification and navigation graph are untouched.
+            if (CanChangeTeamName()) Team.Name = Input.Name;
+            if (canEditRoom) Team.CustomRoom = Input.CustomRoom;
+            if (canEditLocalFields)
             {
-                return NotFound();
+                Team.PrimaryPhoneNumber = Input.PrimaryPhoneNumber;
+                Team.SecondaryPhoneNumber = Input.SecondaryPhoneNumber;
             }
-
-            // If the name cannot be changed, ignore input
-            // Note: It should generally never reach this point because the form itself should not allow this to change.
-            if (!this.CanChangeTeamName())
-            {
-                Team.Name = existingTeam.Name;
-            }
-
-            Team.Name = TeamHelper.UnicodeSanitizeTeamName(Team.Name);
-            if (string.IsNullOrWhiteSpace(Team.Name))
-            {
-                ModelState.AddModelError("Team.Name", "Team names cannot be left blank.");
-                return Page();
-            }
-
-            if (Team.Name != existingTeam.Name && TeamHelper.IsTeamNameTaken(_context, Event.ID, Team.Name))
-            {
-                ModelState.AddModelError("Team.Name", "Another team has this name.");
-                return Page();
-            }
-
-            // keep the room unchanged if an intern event, since interns can't edit their rooms
-            if (Event.IsInternEvent && EventRole != EventRole.admin)
-            {
-                Team.CustomRoom = existingTeam.CustomRoom;
-            }
-
-            // Avoid letting the team tamper with their hint coin count
-            Team.HintCoinCount = existingTeam.HintCoinCount;
-
-            // Avoid letting the team undisqualify itself
-            Team.IsDisqualified = existingTeam.IsDisqualified;
-
-            _context.Entry(existingTeam).State = EntityState.Detached;
-            _context.Attach(Team).State = EntityState.Modified;
+            if (canEditRemote) Team.IsRemoteTeam = Input.IsRemoteTeam;
+            Team.PrimaryContactEmail = Input.PrimaryContactEmail;
+            Team.IsLookingForTeammates = Input.IsLookingForTeammates;
+            Team.Bio = Input.Bio;
 
             try
             {
@@ -113,12 +184,12 @@ namespace ServerCore.Pages.Teams
 
         public bool CanChangeTeamName()
         {
-            return EventRole == EventRole.admin || Event.CanChangeTeamName;
+            return isEditingAsAdmin || Event.CanChangeTeamName;
         }
 
         private bool TeamExists(int teamId)
         {
-            return _context.Teams.Any(e => e.ID == teamId);
+            return _context.Teams.Any(e => e.ID == teamId && e.EventID == Event.ID);
         }
     }
 }

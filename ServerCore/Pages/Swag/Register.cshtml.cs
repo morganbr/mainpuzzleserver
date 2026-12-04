@@ -1,3 +1,5 @@
+using System;
+using System.ComponentModel.DataAnnotations;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
@@ -17,51 +19,83 @@ namespace ServerCore.Pages.Swag
         }
 
         [BindProperty]
-        public PlayerInEvent PlayerInEvent { get; set; }
+        public LunchInput PlayerInEvent { get; set; } = new LunchInput();
+
+        public class LunchInput
+        {
+            public string Lunch { get; set; }
+
+            [MaxLength(500)]
+            public string LunchModifications { get; set; }
+        }
 
         public async Task<IActionResult> OnGetAsync()
         {
-            if (!Event.HasIndividualLunch)
+            if (!Event.HasIndividualLunch || string.IsNullOrWhiteSpace(Event.LunchOptions))
             {
                 return RedirectToPage("/EventSpecific/Index");
             }
 
-            PlayerInEvent = await _context.PlayerInEvent.Where(m => m.Event == Event && m.Player == LoggedInUser).FirstOrDefaultAsync();
-
-            if (PlayerInEvent == null)
+            if (LoggedInUser == null)
             {
-                PlayerInEvent = new PlayerInEvent();
+                return Forbid();
+            }
+
+            var registration = await _context.PlayerInEvent
+                .FirstOrDefaultAsync(m => m.EventId == Event.ID && m.PlayerId == LoggedInUser.ID);
+
+            if (registration != null)
+            {
+                PlayerInEvent = new LunchInput
+                {
+                    Lunch = registration.Lunch,
+                    LunchModifications = registration.LunchModifications
+                };
             }
 
             return Page();
         }
 
-        public async Task<IActionResult> OnPostAsync(int puzzleId)
+        public async Task<IActionResult> OnPostAsync()
         {
-            ModelState.Remove("Swag.Event");
-            ModelState.Remove("Swag.Player");
+            if (LoggedInUser == null)
+            {
+                return Forbid();
+            }
+
+            if (!Event.HasIndividualLunch || string.IsNullOrWhiteSpace(Event.LunchOptions) ||
+                DateTime.UtcNow > Event.TeamMiscDataChangeEnd)
+            {
+                return Forbid();
+            }
+
+            if (!Event.LunchOptions.Split(';')
+                .Where(option => !string.IsNullOrWhiteSpace(option))
+                .Any(option => option.Split(':')[0].Trim().Trim('"') == PlayerInEvent.Lunch))
+            {
+                ModelState.AddModelError("PlayerInEvent.Lunch", "Please select a valid lunch option.");
+            }
+
             if (!ModelState.IsValid)
             {
                 return Page();
             }
 
-            PlayerInEvent editableSwag = await _context.PlayerInEvent.Where(m => m.Event == Event && m.Player == LoggedInUser).FirstOrDefaultAsync();
+            PlayerInEvent editableSwag = await _context.PlayerInEvent
+                .FirstOrDefaultAsync(m => m.EventId == Event.ID && m.PlayerId == LoggedInUser.ID);
 
             if (editableSwag == null)
             {
-                PlayerInEvent.Player = LoggedInUser;
-                PlayerInEvent.Event = Event;
-                _context.PlayerInEvent.Add(PlayerInEvent);
+                editableSwag = new PlayerInEvent
+                {
+                    PlayerId = LoggedInUser.ID,
+                    EventId = Event.ID
+                };
+                _context.PlayerInEvent.Add(editableSwag);
             }
-            else
-            {
-                editableSwag.Lunch = PlayerInEvent.Lunch;
-                editableSwag.LunchModifications = PlayerInEvent.LunchModifications;
-                editableSwag.Player = LoggedInUser;
-                editableSwag.Event = Event;
 
-                _context.Attach(editableSwag).State = EntityState.Modified;
-            }
+            editableSwag.Lunch = PlayerInEvent.Lunch;
+            editableSwag.LunchModifications = PlayerInEvent.LunchModifications;
 
             await _context.SaveChangesAsync();
 

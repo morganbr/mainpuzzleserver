@@ -1,4 +1,6 @@
 ﻿using System;
+using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
 using System.Linq;
 using System.Security.Claims;
 using System.Threading.Tasks;
@@ -34,7 +36,25 @@ namespace ServerCore.Areas.Identity.Pages.Account
         }
 
         [BindProperty]
-        public PuzzleUser Input { get; set; }
+        public RegistrationInput Input { get; set; } = new RegistrationInput();
+
+        public class RegistrationInput
+        {
+            [Required, MaxLength(50)]
+            public string Name { get; set; }
+
+            [Required, EmailAddress, MaxLength(50)]
+            public string Email { get; set; }
+
+            [MaxLength(50), DisplayName("Microsoft Employee Alias")]
+            public string EmployeeAlias { get; set; }
+
+            [Phone, MaxLength(20), DisplayName("Phone Number")]
+            public string PhoneNumber { get; set; }
+
+            [DisplayName("Visible To Others")]
+            public bool VisibleToOthers { get; set; }
+        }
 
         public string LoginProvider { get; set; }
 
@@ -102,10 +122,9 @@ namespace ServerCore.Areas.Identity.Pages.Account
                 LoginProvider = info.LoginProvider;
                 if (info.Principal.HasClaim(c => c.Type == ClaimTypes.Email))
                 {
-                    Input = new PuzzleUser
+                    Input = new RegistrationInput
                     {
-                        Email = info.Principal.FindFirstValue(ClaimTypes.Email),
-                        IdentityUserId = "fake"
+                        Email = info.Principal.FindFirstValue(ClaimTypes.Email)
                     };
                 }
                 return Page();
@@ -123,6 +142,13 @@ namespace ServerCore.Areas.Identity.Pages.Account
                 return RedirectToPage("./Login", new { ReturnUrl = returnUrl });
             }
 
+            LoginProvider = info.LoginProvider;
+            ReturnUrl = returnUrl;
+            if (!ModelState.IsValid)
+            {
+                return Page();
+            }
+
             using (var transaction = _context.Database.BeginTransaction())
             {
                 var user = new IdentityUser { UserName = Input.Email, Email = Input.Email };
@@ -132,31 +158,35 @@ namespace ServerCore.Areas.Identity.Pages.Account
                     result = await _userManager.AddLoginAsync(user, info);
                     if (result.Succeeded)
                     {
-                        Input.IdentityUserId = user.Id;
-
-                        if (ModelState.IsValid)
+                        // Identity and privilege flags must never come from the submitted form.
+                        var puzzleUser = new PuzzleUser
                         {
-                            // If there are no GlobalAdmins make them the GlobalAdmin
-                            if ((Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT") == Environments.Development) && !_context.PuzzleUsers.Where(u => u.IsGlobalAdmin).Any())
-                            {
-                                Input.IsGlobalAdmin = true;
-                            }
+                            IdentityUserId = user.Id,
+                            Email = Input.Email,
+                            Name = Input.Name,
+                            EmployeeAlias = Input.EmployeeAlias,
+                            PhoneNumber = Input.PhoneNumber,
+                            VisibleToOthers = Input.VisibleToOthers,
+                            MayBeAdminOrAuthor = false,
+                            // Preserve the first-admin bootstrap only in development.
+                            IsGlobalAdmin = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT") == Environments.Development
+                                && !_context.PuzzleUsers.Any(u => u.IsGlobalAdmin)
+                        };
 
-                            _context.PuzzleUsers.Add(Input);
-                            await _context.SaveChangesAsync(true);
-                            transaction.Commit();
+                        _context.PuzzleUsers.Add(puzzleUser);
+                        await _context.SaveChangesAsync(true);
+                        transaction.Commit();
 
-                            await _signInManager.SignInAsync(user, isPersistent: false);
-                            _logger.LogInformation("User created an account using {Name} provider.", info.LoginProvider);
+                        await _signInManager.SignInAsync(user, isPersistent: false);
+                        _logger.LogInformation("User created an account using {Name} provider.", info.LoginProvider);
 
-                            return LocalRedirect(returnUrl);
-                        }
+                        return LocalRedirect(returnUrl);
                     }
+                }
 
-                    foreach (var error in result.Errors)
-                    {
-                        ModelState.AddModelError(string.Empty, error.Description);
-                    }
+                foreach (var error in result.Errors)
+                {
+                    ModelState.AddModelError(string.Empty, error.Description);
                 }
             }
 

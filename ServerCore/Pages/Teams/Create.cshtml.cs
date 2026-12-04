@@ -1,4 +1,5 @@
-﻿using System.Linq;
+﻿using System.ComponentModel.DataAnnotations;
+using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
@@ -45,7 +46,25 @@ namespace ServerCore.Pages.Teams
         }
 
         [BindProperty]
-        public Team Team { get; set; }
+        public TeamInput Input { get; set; } = new TeamInput();
+
+        public class TeamInput
+        {
+            [Required, MaxLength(100)]
+            public string Name { get; set; }
+            [MaxLength(200)]
+            public string CustomRoom { get; set; }
+            [Required, MaxLength(500)]
+            public string PrimaryContactEmail { get; set; }
+            [Phone, MaxLength(20)]
+            public string PrimaryPhoneNumber { get; set; }
+            [Phone, MaxLength(20)]
+            public string SecondaryPhoneNumber { get; set; }
+            public bool IsRemoteTeam { get; set; }
+            public bool IsLookingForTeammates { get; set; }
+            [MaxLength(500)]
+            public string Bio { get; set; }
+        }
 
         public async Task<IActionResult> OnPostAsync()
         {
@@ -78,27 +97,45 @@ namespace ServerCore.Pages.Teams
                 return NotFound("You are already on a team. Leave that team before creating a new one.");
             }
 
-            if (string.IsNullOrWhiteSpace(Team.PrimaryContactEmail))
+            // Ignore and do not validate fields that this event's form does not render.
+            if (!Event.AllowsRemoteTeams)
             {
-                ModelState.AddModelError("Team.PrimaryContactEmail", "An email is required.");
+                Input.IsRemoteTeam = false;
+                ModelState.Remove("Input.IsRemoteTeam");
             }
-            else if (!MailHelper.IsValidEmail(Team.PrimaryContactEmail))
+            if (Event.IsRemote || (Event.IsInternEvent && EventRole != EventRole.admin))
             {
-                ModelState.AddModelError("Team.PrimaryContactEmail", "This email address is not valid.");
+                Input.CustomRoom = null;
+                ModelState.Remove("Input.CustomRoom");
+            }
+            if (Event.IsRemote)
+            {
+                Input.PrimaryPhoneNumber = null;
+                Input.SecondaryPhoneNumber = null;
+                ModelState.Remove("Input.PrimaryPhoneNumber");
+                ModelState.Remove("Input.SecondaryPhoneNumber");
             }
 
-            Team.Name = TeamHelper.UnicodeSanitizeTeamName(Team.Name);
-            if (string.IsNullOrWhiteSpace(Team.Name))
+            if (string.IsNullOrWhiteSpace(Input.PrimaryContactEmail))
             {
-                ModelState.AddModelError("Team.Name", "Team names cannot be left blank.");
+                ModelState.AddModelError("Input.PrimaryContactEmail", "An email is required.");
+            }
+            else if (!MailHelper.IsValidEmail(Input.PrimaryContactEmail))
+            {
+                ModelState.AddModelError("Input.PrimaryContactEmail", "This email address is not valid.");
             }
 
-            if (TeamHelper.IsTeamNameTaken(_context, Event.ID, Team.Name))
+            Input.Name = TeamHelper.UnicodeSanitizeTeamName(Input.Name ?? string.Empty);
+            if (string.IsNullOrWhiteSpace(Input.Name))
             {
-                ModelState.AddModelError("Team.Name", "Another team has this name.");
+                ModelState.AddModelError("Input.Name", "Team names cannot be left blank.");
             }
 
-            ModelState.Remove("Team.Event");
+            if (TeamHelper.IsTeamNameTaken(_context, Event.ID, Input.Name))
+            {
+                ModelState.AddModelError("Input.Name", "Another team has this name.");
+            }
+
             if (!ModelState.IsValid)
             {
                 return Page();
@@ -124,7 +161,20 @@ namespace ServerCore.Pages.Teams
             {
                 idToAdd = LoggedInUser.ID;
             }
-            await TeamHelper.CreateTeamAsync(_context, Team, Event, idToAdd);
+            // Only UI-editable fields enter the new entity. Protected scalars and
+            // navigation properties retain their defaults; the helper generates the password.
+            Team team = new Team
+            {
+                Name = Input.Name,
+                CustomRoom = Input.CustomRoom,
+                PrimaryContactEmail = Input.PrimaryContactEmail,
+                PrimaryPhoneNumber = Input.PrimaryPhoneNumber,
+                SecondaryPhoneNumber = Input.SecondaryPhoneNumber,
+                IsRemoteTeam = Event.AllowsRemoteTeams && Input.IsRemoteTeam,
+                IsLookingForTeammates = Input.IsLookingForTeammates,
+                Bio = Input.Bio
+            };
+            await TeamHelper.CreateTeamAsync(_context, team, Event, idToAdd);
 
             int teamId = await GetTeamId();
             if (EventRole == ModelBases.EventRole.play)
